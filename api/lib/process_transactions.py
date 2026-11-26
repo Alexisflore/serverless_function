@@ -359,6 +359,53 @@ def add_cogs_to_transaction(transaction_dict: Dict[str, Any]) -> Dict[str, Any]:
     return transaction_dict
 
 
+# Devises sans décimales (ISO 4217 minor unit = 0) rencontrées sur Shopify
+ZERO_DECIMAL_CURRENCIES = {
+    "JPY", "KRW", "VND", "CLP", "ISK", "PYG", "UGX", "RWF", "BIF", "DJF",
+    "GNF", "KMF", "MGA", "VUV", "XAF", "XOF", "XPF",
+}
+
+
+def round_money(amount: float, currency: str | None = None) -> float:
+    """Arrondi à l'unité de la devise (0,01 ; 1 pour les devises sans décimales)."""
+    unit = Decimal("1") if (currency or "").upper() in ZERO_DECIMAL_CURRENCIES else Decimal("0.01")
+    return float(Decimal(str(amount)).quantize(unit, rounding=ROUND_HALF_UP))
+
+
+def money_times_qty(unit_amount: float, quantity: int, currency: str | None = None) -> float:
+    """Prix unitaire x quantité arrondi à l'unité de la devise (évite 129.95*3 = 389.84999999999997)."""
+    unit = Decimal("1") if (currency or "").upper() in ZERO_DECIMAL_CURRENCIES else Decimal("0.01")
+    return float((Decimal(str(unit_amount)) * quantity).quantize(unit, rounding=ROUND_HALF_UP))
+
+
+def prorate_line_amount(
+    total: float,
+    qty_before: int,
+    qty_this: int,
+    line_qty: int,
+    currency: str | None = None,
+) -> float:
+    """
+    Part d'un montant de ligne (remise, taxe) attribuée à une partie de la quantité.
+
+    Shopify répète les discount_allocations / tax_lines de la ligne de commande
+    entière dans chaque fulfillment : pour une ligne qty 2 expédiée en 2 fois,
+    chaque fulfillment porte 100 % de la remise. On répartit au prorata de la
+    quantité, avec un arrondi cumulatif (à l'unité de la devise : 0,01 ou 1 pour
+    le JPY) pour que la somme des parts soit exactement égale au total de la ligne.
+    """
+    if line_qty <= 0 or (qty_before == 0 and qty_this >= line_qty):
+        return total
+    unit = Decimal("1") if (currency or "").upper() in ZERO_DECIMAL_CURRENCIES else Decimal("0.01")
+    t = Decimal(str(total))
+    q = Decimal(line_qty)
+    upto_qty = min(qty_before + qty_this, line_qty)
+    before_qty = min(qty_before, line_qty)
+    upto = (t * upto_qty / q).quantize(unit, rounding=ROUND_HALF_UP)
+    before = (t * before_qty / q).quantize(unit, rounding=ROUND_HALF_UP)
+    return float(upto - before)
+
+
 def _iso_to_dt(date_str: str) -> datetime:
     """Convertit 2025-03-26T19:11:42-04:00 → obj datetime en UTC."""
     if date_str.endswith("Z"):
@@ -454,11 +501,20 @@ def get_refund_details(
     order_cancelled_date: str | None = None,
     sale_location_ids: Dict[tuple[int | None, int | None], int | None] = None,
     order_cancelled_at: str | None = None,
+    refunded_qty_so_far: Dict[Any, int] | None = None,
 ) -> List[Dict[str, Any]]:
     """
     Retourne une liste d'items détaillés liés au remboursement.
     Traite à la fois les refund_line_items et les order_adjustments.
+
+    refund_line_items[].line_item est la ligne de commande ENTIÈRE (prix unitaire,
+    remises et taxes pour la quantité commandée). Comme côté vente, on rembourse
+    prix unitaire x qté remboursée et on proratise remises/taxes par qté remboursée.
+    refunded_qty_so_far (par line_item id) est partagé entre les refunds d'une même
+    commande pour que l'arrondi cumulatif retombe exactement sur le total de la ligne.
     """
+    if refunded_qty_so_far is None:
+        refunded_qty_so_far = {}
     store_domain = os.getenv("SHOPIFY_STORE_DOMAIN")
     api_version = "2024-10"
     url_refund = (
@@ -520,10 +576,29 @@ def get_refund_details(
         fallback_location_id = 31738513 if get_store_context()["commercial_organisation"].upper() == "US" else location_id
         final_location_id = sale_location_id if (should_use_sale_location and sale_location_id is not None) else fallback_location_id
         refund_quantity = int(refund_item.get("quantity", 1))
+        # Identifiant du refund_line_item dans la description : deux remboursements de la même
+        # ligne (ex. "removed" puis "return") avaient la même description et le check sans date
+        # de process_transactions écrasait le premier par le second.
+        rli_tag = f" [refund line {refund_item.get('id')}]" if refund_item.get("id") else ""
         shop_currency = li.get("price_set", {}).get("shop_money", {}).get("currency_code", get_default_currency())
         presentment_currency = li.get("price_set", {}).get("presentment_money", {}).get("currency_code", shop_currency)
 
         exchange_rate = amount_currency / amount_shop_money if amount_shop_money != 0 else 1.0
+
+        # Prorata remises/taxes par quantité remboursée (cumul entre refunds de la commande)
+        line_id = li.get("id") or refund_item.get("line_item_id")
+        line_qty = int(li.get("quantity") or 0)
+        refund_qty_before = refunded_qty_so_far.get(line_id, 0)
+        refunded_qty_so_far[line_id] = refund_qty_before + refund_quantity
+
+        def _refund_share(amount: float, currency: str | None) -> float:
+            if line_qty <= 0:
+                return amount
+            return prorate_line_amount(amount, refund_qty_before, refund_quantity, line_qty, currency)
+
+        # Prix unitaire x quantité remboursée
+        amount_shop_money = money_times_qty(amount_shop_money, refund_quantity, shop_currency)
+        amount_currency = money_times_qty(amount_currency, refund_quantity, presentment_currency)
 
         # Ligne article remboursée
         orders_details_id = get_orders_details_id(order_id, product_id, li.get("variant_id"), li.get("name"))
@@ -539,6 +614,10 @@ def get_refund_details(
             tax_presentment_amount = float(tax_line.get("price_set", {}).get("presentment_money", {}).get("amount", 0))
             tax_presentment_currency = tax_line.get("price_set", {}).get("presentment_money", {}).get("currency_code", shop_currency)
 
+            tax_exchange_rate = tax_presentment_amount / tax_shop_amount if tax_shop_amount != 0 else exchange_rate
+            tax_shop_amount = _refund_share(tax_shop_amount, tax_currency)
+            tax_presentment_amount = _refund_share(tax_presentment_amount, tax_presentment_currency)
+
             total_shop_tax_amount += tax_shop_amount
             total_presentment_tax_amount += tax_presentment_amount
 
@@ -548,7 +627,9 @@ def get_refund_details(
                 "client_id": client_id,
                 "type": "tax_line",
                 "account_type": "Taxes",
-                "transaction_description": f"Taxes: {tax_line.get('title')}",
+                # Nom de ligne inclus : sinon deux articles remboursés le même jour avaient la même
+                # description et le check (date, description) de process_transactions les fusionnait.
+                "transaction_description": f"Taxes: {tax_line.get('title')} for {li.get('name')} (qty: {refund_quantity}){rli_tag}",
                 "shop_amount": -tax_shop_amount,
                 "amount_currency": -tax_presentment_amount,
                 "transaction_currency": tax_presentment_currency,
@@ -560,7 +641,7 @@ def get_refund_details(
                 "payment_method_name": payment_method_name,
                 "orders_details_id": orders_details_id,
                 "quantity": refund_quantity,
-                "exchange_rate": exchange_rate,
+                "exchange_rate": tax_exchange_rate,
                 "shop_currency": tax_currency,
                 "cogs_unit": None,
                 "cogs_total": None,
@@ -575,9 +656,9 @@ def get_refund_details(
                 "client_id": client_id,
                 "type": "refund_line_item",
                 "account_type": account_type,
-                "transaction_description": f"Return: {li.get('name')} (qty: {refund_quantity})",
-                "shop_amount": -amount_shop_money if not taxes_included else -amount_shop_money + total_shop_tax_amount,
-                "amount_currency": -amount_currency if not taxes_included else -amount_currency + total_presentment_tax_amount,
+                "transaction_description": f"Return: {li.get('name')} (qty: {refund_quantity}){rli_tag}",
+                "shop_amount": -amount_shop_money if not taxes_included else round_money(-amount_shop_money + total_shop_tax_amount, shop_currency),
+                "amount_currency": -amount_currency if not taxes_included else round_money(-amount_currency + total_presentment_tax_amount, presentment_currency),
                 "transaction_currency": presentment_currency,
                 "location_id": final_location_id,
                 "source_name": source_name,
@@ -629,7 +710,9 @@ def get_refund_details(
             discount_presentment_amount = float(discount.get("amount_set", {}).get("presentment_money", {}).get("amount", discount_shop_amount))
             discount_presentment_currency = discount.get("amount_set", {}).get("presentment_money", {}).get("currency_code", get_default_currency())
 
-            exchange_rate = discount_presentment_amount / discount_shop_amount if discount_shop_amount != 0 else 1.0
+            discount_exchange_rate = discount_presentment_amount / discount_shop_amount if discount_shop_amount != 0 else 1.0
+            discount_shop_amount = _refund_share(discount_shop_amount, discount_currency)
+            discount_presentment_amount = _refund_share(discount_presentment_amount, discount_presentment_currency)
 
             items.append({
                 "date": refund_date,
@@ -637,19 +720,20 @@ def get_refund_details(
                 "client_id": client_id,
                 "type": "discount_allocation",
                 "account_type": "Discounts",
-                "transaction_description": f"Return: Discount index {discount.get('discount_application_index')} for {li.get('name')}",
+                "transaction_description": f"Return: Discount index {discount.get('discount_application_index')} for {li.get('name')} (qty: {refund_quantity}){rli_tag}",
                 "shop_amount": discount_shop_amount,
                 "amount_currency": discount_presentment_amount,
                 "transaction_currency": discount_presentment_currency,
                 "location_id": final_location_id,
                 "source_name": source_name,
-                "status": "success",
+                # Même statut que la ligne article / taxes remboursées (était "success" en dur)
+                "status": refund_status,
                 "product_id": product_id,
                 "variant_id": variant_id,
                 "payment_method_name": None,
                 "orders_details_id": orders_details_id,
-                "quantity": 1,
-                "exchange_rate": exchange_rate,
+                "quantity": refund_quantity,
+                "exchange_rate": discount_exchange_rate,
                 "shop_currency": discount_currency,
             })
     
@@ -1127,13 +1211,33 @@ def get_transactions_by_order(order_id: str) -> List[Dict[str, Any]]:
             break
 
     transactions: List[Dict[str, Any]] = []
+    # Valeurs par défaut (commande sans ligne ni total_price_set : évitait un UnboundLocalError en 3.b)
+    exchange_rate = 1.0
+    shop_currency = order.get("currency") or get_default_currency()
 
     # ------------------------------------------------------------------ #
     # 3.a  Lignes d'articles (HT, remises, taxes)
     # ------------------------------------------------------------------ #
 
-    # Collecter tous les line_items traités dans les fulfillments pour éviter les doublons
-    processed_line_items = set()
+    # Quantité commandée par line_item id, et quantité déjà expédiée (fulfillments
+    # "success" déjà traités) pour proratiser remises et taxes par expédition.
+    order_line_qty = {
+        ol.get("id"): int(ol.get("quantity") or 0) for ol in order.get("line_items", [])
+    }
+    fulfilled_qty_so_far: Dict[Any, int] = {}
+    seen_line_dates: set = set()
+    # Repli si une ligne de fulfillment n'a pas d'id : retrouver l'id de la ligne de commande
+    # par (product_id, variant_id), sinon elle serait comptée à nouveau comme non expédiée.
+    order_line_id_by_variant: Dict[tuple, Any] = {}
+    for ol in order.get("line_items", []):
+        order_line_id_by_variant.setdefault((ol.get("product_id"), ol.get("variant_id")), ol.get("id"))
+    # Lignes jumelles (même nom sur plusieurs lignes de commande) : l'id de ligne est ajouté à la
+    # description, sinon process_transactions (dédoublonnage par description) les fusionne.
+    _line_names = [ol.get("name") for ol in order.get("line_items", [])]
+    twin_names = {n for n in _line_names if _line_names.count(n) > 1}
+
+    def _line_tag(name: Any, line_id: Any) -> str:
+        return f" [line {line_id}]" if name in twin_names and line_id is not None else ""
 
     # D'abord, traiter les line_items dans les fulfillments (priorité car ils ont un location_id)
     for f in fulfillments:
@@ -1148,9 +1252,26 @@ def get_transactions_by_order(order_id: str) -> List[Dict[str, Any]]:
             variant_id = li.get("variant_id")
             quantity = int(li.get("quantity", 1))  # Récupération de la quantité
 
-            # Marquer ce line_item comme traité pour éviter les doublons
-            line_item_key = (product_id, variant_id)
-            processed_line_items.add(line_item_key)
+            # Remises/taxes Shopify = montants de la ligne entière : prorata de la qté expédiée
+            line_id = li.get("id") or order_line_id_by_variant.get((product_id, variant_id))
+            line_qty = order_line_qty.get(line_id)
+            qty_before = fulfilled_qty_so_far.get(line_id, 0)
+            fulfilled_qty_so_far[line_id] = qty_before + quantity
+
+            # Même ligne dans deux fulfillments créés à la même seconde : même date et même
+            # description -> le check exact de process_transactions écraserait l'un par l'autre.
+            # On ajoute alors l'id du fulfillment (cas rare, ex. expéditions multi-locations).
+            seen_key = (line_id, created_at)
+            ful_tag = f" [fulfillment {f.get('id')}]" if seen_key in seen_line_dates else ""
+            seen_line_dates.add(seen_key)
+
+            def _share(amount: float, currency: str | None) -> float:
+                # Ligne absente de order.line_items (ex. supprimée par édition) : pas de
+                # quantité de référence, on garde le montant Shopify tel quel.
+                if line_qty is None:
+                    return amount
+                return prorate_line_amount(amount, qty_before, quantity, line_qty, currency)
+
             
             # Récupération de l'orders_details_id pour ce line_item
             orders_details_id = get_orders_details_id(order_id, product_id, variant_id, li.get("name"))
@@ -1167,7 +1288,8 @@ def get_transactions_by_order(order_id: str) -> List[Dict[str, Any]]:
 
             exchange_rate = presentment_amount / shop_amount if shop_amount != 0 else 1.0
 
-            #  – remises éventuelles (déjà calculées pour la quantité totale dans Shopify)
+            #  – remises éventuelles (calculées par Shopify pour la quantité totale de la ligne,
+            #    ramenées à la quantité de ce fulfillment via _share)
             for d in li.get("discount_allocations", []):
                 # Utilise presentment_money si disponible pour les remises
                 disc_amount_set = d.get("amount_set", {})
@@ -1179,7 +1301,12 @@ def get_transactions_by_order(order_id: str) -> List[Dict[str, Any]]:
                 disc_shop_amount = float(disc_shop.get("amount", 0))
                 disc_shop_currency = disc_shop.get("currency_code", shop_currency)
 
-                exchange_rate = disc_presentment_amount / disc_shop_amount if disc_shop_amount != 0 else 1.0
+                # Taux calculé sur les montants complets (avant prorata) et gardé dans une
+                # variable dédiée : il ne doit pas écraser le taux de la ligne de vente.
+                disc_exchange_rate = disc_presentment_amount / disc_shop_amount if disc_shop_amount != 0 else 1.0
+
+                disc_presentment_amount = _share(disc_presentment_amount, disc_presentment_currency or presentment_currency)
+                disc_shop_amount = _share(disc_shop_amount, disc_shop_currency)
 
                 transactions.append(
                     {
@@ -1188,7 +1315,7 @@ def get_transactions_by_order(order_id: str) -> List[Dict[str, Any]]:
                         "client_id": client_id,
                         "type": "discount_line",
                         "account_type": "Discounts",
-                        "transaction_description": f"Discount index {d.get('discount_application_index')} for {li.get('name')} (qty: {quantity})",
+                        "transaction_description": f"Discount index {d.get('discount_application_index')} for {li.get('name')} (qty: {quantity}){_line_tag(li.get('name'), line_id)}{ful_tag}",
                         "shop_amount": -disc_shop_amount,  # Négatif car c'est une remise
                         "amount_currency": -disc_presentment_amount,
                         "transaction_currency": disc_presentment_currency,
@@ -1200,12 +1327,12 @@ def get_transactions_by_order(order_id: str) -> List[Dict[str, Any]]:
                         "payment_method_name": payment_method_name,
                         "orders_details_id": orders_details_id,
                         "quantity": quantity,
-                        "exchange_rate": exchange_rate,
+                        "exchange_rate": disc_exchange_rate,
                         "shop_currency": disc_shop_currency,
                     }
                 )
 
-            #  – taxes (déjà calculées pour la quantité totale dans Shopify)
+            #  – taxes (calculées par Shopify pour la quantité totale de la ligne, ramenées via _share)
             # Initialiser les variables de taxes pour chaque line item
             total_shop_tax_amount = 0
             total_presentment_tax_amount = 0
@@ -1220,7 +1347,10 @@ def get_transactions_by_order(order_id: str) -> List[Dict[str, Any]]:
                 tax_shop_amount = float(tax_shop.get("amount", 0))
                 tax_shop_currency = tax_shop.get("currency_code", shop_currency)
 
-                exchange_rate = tax_presentment_amount / tax_shop_amount if tax_shop_amount != 0 else 1.0
+                tax_exchange_rate = tax_presentment_amount / tax_shop_amount if tax_shop_amount != 0 else 1.0
+
+                tax_presentment_amount = _share(tax_presentment_amount, tax_presentment_currency or presentment_currency)
+                tax_shop_amount = _share(tax_shop_amount, tax_shop_currency)
 
                 total_shop_tax_amount += tax_shop_amount
                 total_presentment_tax_amount += tax_presentment_amount
@@ -1232,7 +1362,7 @@ def get_transactions_by_order(order_id: str) -> List[Dict[str, Any]]:
                         "client_id": client_id,
                         "type": "tax_line",
                         "account_type": "Taxes",
-                        "transaction_description": f"{tax.get('title')} for {li.get('name')} (qty: {quantity})",
+                        "transaction_description": f"{tax.get('title')} for {li.get('name')} (qty: {quantity}){_line_tag(li.get('name'), line_id)}{ful_tag}",
                         "shop_amount": tax_shop_amount,
                         "amount_currency": tax_presentment_amount,
                         "transaction_currency": tax_presentment_currency,
@@ -1244,13 +1374,13 @@ def get_transactions_by_order(order_id: str) -> List[Dict[str, Any]]:
                         "payment_method_name": payment_method_name,
                         "orders_details_id": orders_details_id,
                         "quantity": quantity,
-                        "exchange_rate": exchange_rate,
+                        "exchange_rate": tax_exchange_rate,
                         "shop_currency": tax_shop_currency,
                     }
                 )
             # Multiplier par la quantité pour obtenir le montant total
-            shop_amount = shop_amount * quantity
-            presentment_amount = presentment_amount * quantity
+            shop_amount = money_times_qty(shop_amount, quantity, shop_currency)
+            presentment_amount = money_times_qty(presentment_amount, quantity, presentment_currency)
             
             # Calculer les COGS pour cette transaction de vente
             cogs_unit, cogs_total = calculate_cogs_values(product_id, variant_id, quantity, "Sales")
@@ -1263,9 +1393,9 @@ def get_transactions_by_order(order_id: str) -> List[Dict[str, Any]]:
                     "client_id": client_id,
                     "type": "sales_gross",
                     "account_type": "Sales",
-                    "transaction_description": f"{li.get('name')} Gross HT (qty: {quantity})",
-                    "shop_amount": shop_amount if not taxes_included else shop_amount - total_shop_tax_amount,
-                    "amount_currency": presentment_amount if not taxes_included else presentment_amount - total_presentment_tax_amount,
+                    "transaction_description": f"{li.get('name')} Gross HT (qty: {quantity}){_line_tag(li.get('name'), line_id)}{ful_tag}",
+                    "shop_amount": shop_amount if not taxes_included else round_money(shop_amount - total_shop_tax_amount, shop_currency),
+                    "amount_currency": presentment_amount if not taxes_included else round_money(presentment_amount - total_presentment_tax_amount, presentment_currency),
                     "transaction_currency": presentment_currency,
                     "location_id": location_id,
                     "source_name": source_name,
@@ -1292,17 +1422,28 @@ def get_transactions_by_order(order_id: str) -> List[Dict[str, Any]]:
         primary_location_id = fulfillments[0].get("location_id")
     
     # Traiter les line_items directement depuis la commande pour ceux non encore expédiés
+    # Suivi par id de ligne (et non par (product_id, variant_id), qui confondait deux
+    # lignes du même variant et toutes les lignes custom (None, None)).
     for li in order.get("line_items", []):
         product_id = li.get("product_id")
         variant_id = li.get("variant_id")
-        line_item_key = (product_id, variant_id)
-        
-        # Skip si déjà traité dans les fulfillments
-        if line_item_key in processed_line_items:
+
+        # Quantité restant à expédier = qté commandée - qté déjà expédiée (fulfillments success)
+        line_qty = int(li.get("quantity", 1))
+        already_fulfilled = fulfilled_qty_so_far.get(li.get("id"), 0)
+        quantity = line_qty - already_fulfilled
+        if quantity <= 0:
             continue
-            
-        quantity = int(li.get("quantity", 1))
-        
+
+        def _remaining_share(amount: float, currency: str | None) -> float:
+            return prorate_line_amount(amount, already_fulfilled, quantity, line_qty, currency)
+
+        # Description toujours distincte des lignes expédiées : sinon le check sans date de
+        # process_transactions confond la ligne pending avec une ligne expédiée de même
+        # description (même ligne partiellement expédiée, ou ligne jumelle du même variant)
+        # et écrase l'une par l'autre.
+        qty_label = f"qty: {quantity}, unfulfilled"
+
         # Récupération de l'orders_details_id pour ce line_item
         orders_details_id = get_orders_details_id(order_id, product_id, variant_id, li.get("name"))
 
@@ -1328,7 +1469,10 @@ def get_transactions_by_order(order_id: str) -> List[Dict[str, Any]]:
             disc_shop_currency = disc_shop.get("currency_code", shop_currency)
 
             disc_exchange_rate = disc_presentment_amount / disc_shop_amount if disc_shop_amount != 0 else 1.0
-            
+
+            disc_presentment_amount = _remaining_share(disc_presentment_amount, disc_presentment_currency or presentment_currency)
+            disc_shop_amount = _remaining_share(disc_shop_amount, disc_shop_currency)
+
             transactions.append(
                 {
                     "date": order.get("created_at"),
@@ -1336,7 +1480,7 @@ def get_transactions_by_order(order_id: str) -> List[Dict[str, Any]]:
                     "client_id": client_id,
                     "type": "discount_line",
                     "account_type": "Discounts",
-                    "transaction_description": f"Discount index {d.get('discount_application_index')} for {li.get('name')} (qty: {quantity})",
+                    "transaction_description": f"Discount index {d.get('discount_application_index')} for {li.get('name')} ({qty_label}){_line_tag(li.get('name'), li.get('id'))}",
                     "shop_amount": -disc_shop_amount,
                     "amount_currency": -disc_presentment_amount,
                     "transaction_currency": disc_presentment_currency,
@@ -1368,6 +1512,9 @@ def get_transactions_by_order(order_id: str) -> List[Dict[str, Any]]:
             
             tax_exchange_rate = tax_presentment_amount / tax_shop_amount if tax_shop_amount != 0 else 1.0
 
+            tax_presentment_amount = _remaining_share(tax_presentment_amount, tax_presentment_currency or presentment_currency)
+            tax_shop_amount = _remaining_share(tax_shop_amount, tax_shop_currency or shop_currency)
+
             total_shop_tax_amount += tax_shop_amount
             total_presentment_tax_amount += tax_presentment_amount
 
@@ -1378,7 +1525,7 @@ def get_transactions_by_order(order_id: str) -> List[Dict[str, Any]]:
                     "client_id": client_id,
                     "type": "tax_line",
                     "account_type": "Taxes",
-                    "transaction_description": f"{tax.get('title')} for {li.get('name')} (qty: {quantity})",
+                    "transaction_description": f"{tax.get('title')} for {li.get('name')} ({qty_label}){_line_tag(li.get('name'), li.get('id'))}",
                     "shop_amount": tax_shop_amount,
                     "amount_currency": tax_presentment_amount,
                     "transaction_currency": tax_presentment_currency,
@@ -1397,7 +1544,11 @@ def get_transactions_by_order(order_id: str) -> List[Dict[str, Any]]:
 
         # Calculer les COGS pour cette transaction de vente non-expédiée
         cogs_unit, cogs_total = calculate_cogs_values(product_id, variant_id, quantity, "Sales")
-        
+
+        # Prix unitaire x quantité restante (comme pour les lignes expédiées)
+        shop_amount = money_times_qty(shop_amount, quantity, shop_currency)
+        presentment_amount = money_times_qty(presentment_amount, quantity, presentment_currency)
+
         # Créer les transactions pour les line_items non-expédiés
         # Utiliser la date de création de la commande et un statut "pending"
         transactions.append(
@@ -1407,9 +1558,9 @@ def get_transactions_by_order(order_id: str) -> List[Dict[str, Any]]:
                 "client_id": client_id,
                 "type": "sales_gross",
                 "account_type": "Sales",
-                "transaction_description": f"{li.get('name')} Gross HT (qty: {quantity})",
-                "shop_amount": shop_amount if not taxes_included else shop_amount - total_shop_tax_amount,
-                "amount_currency": presentment_amount if not taxes_included else presentment_amount - total_presentment_tax_amount,
+                "transaction_description": f"{li.get('name')} Gross HT ({qty_label}){_line_tag(li.get('name'), li.get('id'))}",
+                "shop_amount": shop_amount if not taxes_included else round_money(shop_amount - total_shop_tax_amount, shop_currency),
+                "amount_currency": presentment_amount if not taxes_included else round_money(presentment_amount - total_presentment_tax_amount, presentment_currency),
                 "transaction_currency": presentment_currency,
                 "location_id": primary_location_id,  # Utilise le location principal
                 "source_name": source_name,
@@ -1428,7 +1579,17 @@ def get_transactions_by_order(order_id: str) -> List[Dict[str, Any]]:
     # ------------------------------------------------------------------ #
     # 3.b  Transactions financières (split-tender, Shop Pay, remboursements)
     # ------------------------------------------------------------------ #
-    
+
+    # Taux de la commande (presentment / shop) pris sur total_price_set, au lieu de la valeur
+    # laissée par la dernière ligne traitée plus haut (qui dépendait de l'ordre des lignes et
+    # pouvait valoir 1.0 sur une taxe à 0.00). Repli sur l'ancienne valeur si total absent ou nul.
+    _order_total = order.get("total_price_set") or {}
+    _order_shop_total = float((_order_total.get("shop_money") or {}).get("amount") or 0)
+    _order_presentment_total = float((_order_total.get("presentment_money") or {}).get("amount") or 0)
+    if _order_shop_total and _order_presentment_total:
+        exchange_rate = _order_presentment_total / _order_shop_total
+        shop_currency = (_order_total.get("shop_money") or {}).get("currency_code") or shop_currency
+
     for t in tx_list:
         # Utilise le location_id de la transaction, sinon celui du fulfillment principal
         transaction_location_id = t.get("location_id") or primary_location_id
@@ -1467,7 +1628,7 @@ def get_transactions_by_order(order_id: str) -> List[Dict[str, Any]]:
                 # Le montant de la transaction est déjà dans la devise locale
                 # Il faut le convertir en USD en utilisant le bon taux
                 # Utiliser l'exchange_rate global de la commande (USD/Local)
-                amount_usd = tx_amount_local / exchange_rate
+                amount_usd = round_money(tx_amount_local / exchange_rate, shop_currency)
                 amount_local = tx_amount_local
             else:
                 # Transaction déjà en USD
@@ -1532,6 +1693,7 @@ def get_transactions_by_order(order_id: str) -> List[Dict[str, Any]]:
             if key not in sale_location_ids:
                 sale_location_ids[key] = tx.get("location_id")
     
+    refunded_qty_so_far: Dict[Any, int] = {}
     for r in refunds:
         refund_id = r.get("id")
         transactions.extend(
@@ -1546,6 +1708,7 @@ def get_transactions_by_order(order_id: str) -> List[Dict[str, Any]]:
                 order_cancelled_date=order_cancelled_date,
                 sale_location_ids=sale_location_ids,
                 order_cancelled_at=order_cancelled_date,
+                refunded_qty_so_far=refunded_qty_so_far,
             )
         )
 
