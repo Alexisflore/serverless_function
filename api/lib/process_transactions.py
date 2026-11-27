@@ -14,6 +14,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from functools import wraps
 import time
 import requests
+import copy
 import psycopg2
 from psycopg2 import OperationalError
 from dotenv import load_dotenv
@@ -388,6 +389,36 @@ ZERO_DECIMAL_CURRENCIES = {
 }
 
 
+def merge_tax_lines(tax_lines: List[Dict[str, Any]] | None) -> List[Dict[str, Any]]:
+    """
+    Additionne les tax_lines de même titre.
+
+    Après une édition de commande, Shopify peut renvoyer pour une même ligne deux tax_lines
+    de même titre (ex. "California State Tax" à 0.00 puis au vrai montant). Elles donnaient la
+    même transaction_description et le dédoublonnage de process_transactions gardait la
+    dernière (parfois celle à 0) : la taxe était perdue. Montants shop et presentment sommés,
+    devises et taux de la première occurrence conservés.
+    """
+    merged: Dict[Any, Dict[str, Any]] = {}
+    for tax in tax_lines or []:
+        key = tax.get("title")
+        if key not in merged:
+            merged[key] = copy.deepcopy(tax)
+            continue
+        target = merged[key].setdefault("price_set", {})
+        for money_key in ("shop_money", "presentment_money"):
+            add = float(tax.get("price_set", {}).get(money_key, {}).get("amount", 0) or 0)
+            bucket = target.setdefault(money_key, {})
+            bucket["amount"] = str(round(float(bucket.get("amount", 0) or 0) + add, 6))
+            if not bucket.get("currency_code"):
+                cc = tax.get("price_set", {}).get(money_key, {}).get("currency_code")
+                if cc:
+                    bucket["currency_code"] = cc
+        if not merged[key].get("rate"):
+            merged[key]["rate"] = tax.get("rate")
+    return list(merged.values())
+
+
 def round_money(amount: float, currency: str | None = None) -> float:
     """Arrondi à l'unité de la devise (0,01 ; 1 pour les devises sans décimales)."""
     unit = Decimal("1") if (currency or "").upper() in ZERO_DECIMAL_CURRENCIES else Decimal("0.01")
@@ -630,7 +661,7 @@ def get_refund_details(
 
         total_shop_tax_amount = 0
         total_presentment_tax_amount = 0
-        for tax_line in li.get("tax_lines", []):
+        for tax_line in merge_tax_lines(li.get("tax_lines")):
             tax_shop_amount = float(tax_line.get("price_set", {}).get("shop_money", {}).get("amount", 0))
             tax_currency = tax_line.get("price_set", {}).get("shop_money", {}).get("currency_code", shop_currency)
             tax_presentment_amount = float(tax_line.get("price_set", {}).get("presentment_money", {}).get("amount", 0))
@@ -1370,7 +1401,7 @@ def get_transactions_by_order(order_id: str) -> List[Dict[str, Any]]:
             # Initialiser les variables de taxes pour chaque line item
             total_shop_tax_amount = 0
             total_presentment_tax_amount = 0
-            for tax in li.get("tax_lines", []):
+            for tax in merge_tax_lines(li.get("tax_lines")):
                 # Utilise presentment_money si disponible pour les taxes
                 tax_price_set = tax.get("price_set", {})
                 tax_presentment = tax_price_set.get("presentment_money", {})
@@ -1534,7 +1565,7 @@ def get_transactions_by_order(order_id: str) -> List[Dict[str, Any]]:
         # Taxes
         total_shop_tax_amount = 0
         total_presentment_tax_amount = 0
-        for tax in li.get("tax_lines", []):
+        for tax in merge_tax_lines(li.get("tax_lines")):
             tax_price_set = tax.get("price_set", {})
             tax_presentment = tax_price_set.get("presentment_money", {})
             tax_shop = tax_price_set.get("shop_money", {})
