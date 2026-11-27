@@ -117,7 +117,8 @@ def _pg_connect():
     return psycopg2.connect(db_url, connect_timeout=10)
 
 @db_retry(max_retries=3)
-def get_orders_details_id(order_id: str, product_id: int | None, variant_id: int | None, name: str | None) -> int | None:
+def get_orders_details_id(order_id: str, product_id: int | None, variant_id: int | None, name: str | None,
+                          line_item_id: int | None = None) -> int | None:
     """
     Récupère l'ID orders_details correspondant à un produit/variant d'une commande.
     Le retry est géré automatiquement par le décorateur @db_retry.
@@ -127,6 +128,10 @@ def get_orders_details_id(order_id: str, product_id: int | None, variant_id: int
         product_id: ID du produit (peut être None pour les transactions financières globales)
         variant_id: ID du variant (peut être None pour les transactions financières globales)
         name: nom du produit (peut être None pour les transactions financières globales)
+        line_item_id: id Shopify de la ligne de commande (= orders_details._id_order_detail).
+            Prioritaire : (order, product, variant) est ambigu quand une commande a deux
+            lignes du même variant, et LIMIT 1 rattachait tout à la première.
+            Repli sur la recherche par variant si la ligne n'est pas (encore) en base.
     Returns:
         L'ID orders_details correspondant ou None si pas de correspondance
     """
@@ -137,6 +142,23 @@ def get_orders_details_id(order_id: str, product_id: int | None, variant_id: int
         logger.debug(f"Récupération orders_details_id pour order_id={order_id}, product_id={product_id}, variant_id={variant_id}, name={name}")
         conn = _pg_connect()
         cur = conn.cursor()
+
+        if line_item_id is not None:
+            cur.execute(
+                """
+                SELECT _id_order_detail
+                FROM orders_details
+                WHERE _id_order_detail = %s
+                  AND _id_order::bigint = %s
+                LIMIT 1
+                """,
+                [int(line_item_id), int(order_id)],
+            )
+            result = cur.fetchone()
+            if result:
+                logger.debug(f"orders_details_id trouvé par line_item_id: {result[0]}")
+                return result[0]
+            logger.debug(f"line_item_id={line_item_id} absent de orders_details, repli sur product/variant")
 
         if product_id is None and variant_id is None and name is not None:
             query = """
@@ -601,7 +623,7 @@ def get_refund_details(
         amount_currency = money_times_qty(amount_currency, refund_quantity, presentment_currency)
 
         # Ligne article remboursée
-        orders_details_id = get_orders_details_id(order_id, product_id, li.get("variant_id"), li.get("name"))
+        orders_details_id = get_orders_details_id(order_id, product_id, li.get("variant_id"), li.get("name"), line_item_id=line_id)
         
         # Calculer les COGS pour ce remboursement
         cogs_unit, cogs_total = calculate_cogs_values(product_id, variant_id, refund_quantity, "Returns")
@@ -853,8 +875,21 @@ def extract_duties_transactions(order: Dict[str, Any], order_id: str, client_id:
     #             "shop_currency": shop_currency,
     #         })
     
-    # Collecter les line_items traités dans les fulfillments pour éviter les doublons
+    # Collecter les lignes traitées dans les fulfillments pour éviter les doublons.
+    # Suivi par id de ligne : (product_id, variant_id) confondait deux lignes du même
+    # variant, et les droits de la ligne jumelle non expédiée étaient ignorés.
     processed_line_items = set()
+    order_line_id_by_variant: Dict[tuple, Any] = {}
+    for ol in order.get("line_items", []):
+        order_line_id_by_variant.setdefault((ol.get("product_id"), ol.get("variant_id")), ol.get("id"))
+    # Lignes jumelles (même nom) : l'id de ligne est ajouté à la description, sinon
+    # process_transactions (dédoublonnage par description) fusionne leurs droits.
+    _line_names = [ol.get("name") for ol in order.get("line_items", [])]
+    twin_names = {n for n in _line_names if _line_names.count(n) > 1}
+
+    def _duty_description(name: Any, line_id: Any) -> str:
+        tag = f" [line {line_id}]" if name in twin_names and line_id is not None else ""
+        return f"Duties: {name}{tag}"
     
     # Duties au niveau des line items dans les fulfillments
     for fulfillment in order.get("fulfillments", []):
@@ -864,10 +899,10 @@ def extract_duties_transactions(order: Dict[str, Any], order_id: str, client_id:
         for line_item in fulfillment.get("line_items", []):
             product_id = line_item.get("product_id")
             variant_id = line_item.get("variant_id")
-            line_item_key = (product_id, variant_id)
-            processed_line_items.add(line_item_key)
+            line_id = line_item.get("id") or order_line_id_by_variant.get((product_id, variant_id))
+            processed_line_items.add(line_id)
             
-            orders_details_id = get_orders_details_id(order_id, product_id, variant_id, line_item.get("name"))
+            orders_details_id = get_orders_details_id(order_id, product_id, variant_id, line_item.get("name"), line_item_id=line_id)
             
             duties = line_item.get("duties", [])
             for duty in duties:
@@ -890,7 +925,7 @@ def extract_duties_transactions(order: Dict[str, Any], order_id: str, client_id:
                         "client_id": client_id,
                         "type": "duties_charge",
                         "account_type": "Duties",
-                        "transaction_description": f"Duties: {line_item.get('name', 'Line Item Duty')}",
+                        "transaction_description": _duty_description(line_item.get("name", "Line Item Duty"), line_id),
                         "shop_amount": shop_amount,
                         "amount_currency": presentment_amount,
                         "transaction_currency": presentment_currency,
@@ -911,13 +946,12 @@ def extract_duties_transactions(order: Dict[str, Any], order_id: str, client_id:
     for line_item in order.get("line_items", []):
         product_id = line_item.get("product_id")
         variant_id = line_item.get("variant_id")
-        line_item_key = (product_id, variant_id)
         
         # Skip si déjà traité dans les fulfillments
-        if line_item_key in processed_line_items:
+        if line_item.get("id") in processed_line_items:
             continue
             
-        orders_details_id = get_orders_details_id(order_id, product_id, variant_id, line_item.get("name"))
+        orders_details_id = get_orders_details_id(order_id, product_id, variant_id, line_item.get("name"), line_item_id=line_item.get("id"))
         
         duties = line_item.get("duties", [])
         for duty in duties:
@@ -940,7 +974,7 @@ def extract_duties_transactions(order: Dict[str, Any], order_id: str, client_id:
                     "client_id": client_id,
                     "type": "duties_charge",
                     "account_type": "Duties",
-                    "transaction_description": f"Duties: {line_item.get('name', 'Line Item Duty')}",
+                    "transaction_description": _duty_description(line_item.get("name", "Line Item Duty"), line_item.get("id")),
                     "shop_amount": shop_amount,
                     "amount_currency": presentment_amount,
                     "transaction_currency": presentment_currency,
@@ -1274,7 +1308,7 @@ def get_transactions_by_order(order_id: str) -> List[Dict[str, Any]]:
 
             
             # Récupération de l'orders_details_id pour ce line_item
-            orders_details_id = get_orders_details_id(order_id, product_id, variant_id, li.get("name"))
+            orders_details_id = get_orders_details_id(order_id, product_id, variant_id, li.get("name"), line_item_id=line_id)
 
             # Utilise presentment_money si disponible, sinon shop_money
             price_set = li.get("price_set", {})
@@ -1445,7 +1479,7 @@ def get_transactions_by_order(order_id: str) -> List[Dict[str, Any]]:
         qty_label = f"qty: {quantity}, unfulfilled"
 
         # Récupération de l'orders_details_id pour ce line_item
-        orders_details_id = get_orders_details_id(order_id, product_id, variant_id, li.get("name"))
+        orders_details_id = get_orders_details_id(order_id, product_id, variant_id, li.get("name"), line_item_id=li.get("id"))
 
         # Utilise presentment_money si disponible, sinon shop_money
         price_set = li.get("price_set", {})
